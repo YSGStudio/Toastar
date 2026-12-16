@@ -2,10 +2,10 @@ import { randomUUID } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser, getScopedSupabaseClient } from "@/lib/auth/session";
 import { fetchArtworkList } from "@/lib/artworks";
-import { ARTWORK_BUCKET, artworkFilePath, artworkThumbnailPath } from "@/lib/storagePaths";
+import { ARTWORK_BUCKET, artworkFolderPath, artworkThumbnailPath } from "@/lib/storagePaths";
 import { fetchLinkPreviewImage } from "@/lib/ogImage";
-import { checkForAbusiveContent, flaggedContentMessage } from "@/lib/contentModeration";
-import { detectArtworkType } from "@/lib/artworkTypes";
+import { checkCanUpload, readArtworkText } from "@/lib/artworkUpload";
+import { detectArtworkType, FILE_TOO_LARGE_MESSAGE, MAX_FILE_BYTES } from "@/lib/artworkTypes";
 import type { ArtworkType } from "@/types/database";
 
 export async function GET(req: NextRequest) {
@@ -26,144 +26,109 @@ export async function GET(req: NextRequest) {
   return NextResponse.json({ artworks });
 }
 
+const UUID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/**
+ * 작품을 등록한다. 파일 작품은 /api/artworks/upload-url 에서 받은 주소로 파일을 먼저 올린 뒤
+ * artworkId 만 보낸다. 파일의 형식과 크기는 저장소에 실제로 올라온 것을 보고 판정한다.
+ */
 export async function POST(req: NextRequest) {
   const user = await getCurrentUser();
   if (!user || user.role !== "student") {
     return NextResponse.json({ error: "학생만 작품을 업로드할 수 있습니다." }, { status: 403 });
   }
 
-  const form = await req.formData();
-  const title = String(form.get("title") ?? "").trim();
-  const aiHelpDescription = String(form.get("aiHelpDescription") ?? "").trim() || null;
-  const selfDescription = String(form.get("selfDescription") ?? "").trim() || null;
-  const isLink = String(form.get("type") ?? "") === "link";
-  const linkUrl = String(form.get("linkUrl") ?? "").trim();
-  const file = form.get("file");
-  const thumbnailFile = form.get("thumbnail");
-
-  if (!title) {
-    return NextResponse.json({ error: "제목을 선택해 주세요." }, { status: 400 });
+  const body = await req.json().catch(() => null);
+  if (!body) {
+    // 배포 전에 열어 둔 화면은 예전 방식(파일째 전송)으로 보낸다.
+    return NextResponse.json(
+      { error: "화면을 새로고침한 뒤 다시 올려 주세요." },
+      { status: 400 },
+    );
   }
+
+  const text = readArtworkText(body);
+  const isLink = body.type === "link";
+  const linkUrl = String(body.linkUrl ?? "").trim();
+
   if (isLink && !linkUrl) {
     return NextResponse.json({ error: "링크 주소를 입력해 주세요." }, { status: 400 });
   }
-  if (!isLink && !(file instanceof File)) {
+  if (!isLink && !UUID_PATTERN.test(String(body.artworkId ?? ""))) {
     return NextResponse.json({ error: "파일을 첨부해 주세요." }, { status: 400 });
   }
 
-  // 작품 형식은 클라이언트가 보낸 값이 아니라 실제 파일에서 판별한다.
+  const client = await getScopedSupabaseClient(user);
+  const bucket = client.storage.from(ARTWORK_BUCKET);
+  const artworkId = isLink ? randomUUID() : String(body.artworkId).toLowerCase();
+  const ids = { classId: user.classId, studentId: user.studentId, artworkId };
+
   let type: ArtworkType = "link";
-  if (!isLink && file instanceof File) {
-    const detected = detectArtworkType(file);
-    if (!detected) {
+  let filePath = linkUrl;
+  let thumbnailPath: string | null = null;
+  let uploadedPaths: string[] = [];
+
+  if (!isLink) {
+    // 이미 등록된 작품이면 여기서 끝낸다. 아래의 파일 정리가 등록된 작품의 파일을 지우면 안 된다.
+    const { data: registered, error: lookupError } = await client
+      .from("artworks")
+      .select("id")
+      .eq("id", artworkId)
+      .maybeSingle();
+    if (lookupError) {
+      return NextResponse.json({ error: lookupError.message }, { status: 400 });
+    }
+    if (registered) {
+      return NextResponse.json({ error: "이번 기간에는 이미 작품을 올렸습니다." }, { status: 409 });
+    }
+
+    const folder = artworkFolderPath(ids);
+    const { data: files } = await bucket.list(folder);
+    const original = files?.find((f) => f.name.startsWith("original."));
+    if (!original) {
       return NextResponse.json(
-        { error: "이미지·동영상·오디오·PDF 파일만 올릴 수 있어요." },
+        { error: "파일이 올라가지 않았어요. 다시 시도해 주세요." },
         { status: 400 },
       );
     }
+    uploadedPaths = files!.map((f) => `${folder}/${f.name}`);
+
+    const detected = detectArtworkType({
+      name: original.name,
+      type: String(original.metadata?.mimetype ?? ""),
+    });
+    if (!detected || Number(original.metadata?.size) > MAX_FILE_BYTES) {
+      await bucket.remove(uploadedPaths);
+      return NextResponse.json(
+        { error: detected ? FILE_TOO_LARGE_MESSAGE : "이미지·동영상·오디오·PDF 파일만 올릴 수 있어요." },
+        { status: 400 },
+      );
+    }
+
     type = detected;
+    filePath = `${folder}/${original.name}`;
+    if (files!.some((f) => f.name === "thumbnail.jpg")) {
+      thumbnailPath = artworkThumbnailPath(ids);
+    } else if (type === "image") {
+      thumbnailPath = filePath;
+    }
   }
 
-  const client = await getScopedSupabaseClient(user);
-
-  // 제목 검증·비속어 검사·기간 조회는 서로 독립이므로 병렬로 실행한다 (OpenAI 검사가 가장 느리다).
-  const combinedText = [aiHelpDescription, selfDescription].filter(Boolean).join("\n");
-  const [{ data: titlePreset }, moderation, { data: currentPeriod }] = await Promise.all([
-    client
-      .from("title_presets")
-      .select("id")
-      .eq("class_id", user.classId)
-      .eq("title", title)
-      .maybeSingle(),
-    combinedText
-      ? checkForAbusiveContent(combinedText)
-      : Promise.resolve({ flagged: false, reason: null }),
-    client
-      .from("periods")
-      .select("id, phase")
-      // 기간은 전교 공통이다. 진행 중인 기간은 하나뿐이다.
-      .neq("phase", "closed")
-      .maybeSingle(),
-  ]);
-
-  if (!titlePreset) {
-    return NextResponse.json(
-      { error: "선생님이 등록한 제목 중에서 선택해 주세요." },
-      { status: 400 },
-    );
+  const checked = await checkCanUpload(client, user, text);
+  if (checked.error) {
+    if (uploadedPaths.length > 0) await bucket.remove(uploadedPaths);
+    return checked.error;
   }
-
-  if (moderation.flagged) {
-    return NextResponse.json(
-      {
-        error: flaggedContentMessage(moderation),
-        code: "CONTENT_FLAGGED",
-      },
-      { status: 400 },
-    );
-  }
-
-  if (!currentPeriod) {
-    return NextResponse.json({ error: "현재 진행 중인 게시 기간이 없습니다." }, { status: 400 });
-  }
-  // 게시 단계에서만 작품을 올릴 수 있다. 투표가 시작되면 게시는 마감된다.
-  if (currentPeriod.phase !== "posting") {
-    return NextResponse.json(
-      { error: "지금은 투표 기간이라 작품을 올릴 수 없어요.", code: "POSTING_CLOSED" },
-      { status: 400 },
-    );
-  }
-
-  const { data: existing } = await client
-    .from("artworks")
-    .select("id")
-    .eq("student_id", user.studentId)
-    .eq("period_id", currentPeriod.id)
-    .maybeSingle();
-
-  if (existing) {
-    return NextResponse.json({ error: "이번 기간에는 이미 작품을 올렸습니다." }, { status: 409 });
-  }
-
-  const artworkId = randomUUID();
-  let filePath = linkUrl;
-  let thumbnailPath: string | null = null;
 
   if (isLink) {
     const preview = await fetchLinkPreviewImage(linkUrl);
     if (preview) {
-      thumbnailPath = artworkThumbnailPath({ classId: user.classId, studentId: user.studentId, artworkId });
-      const { error: thumbError } = await client.storage
-        .from(ARTWORK_BUCKET)
-        .upload(thumbnailPath, preview.bytes, { contentType: preview.contentType, upsert: true });
-      if (thumbError) thumbnailPath = null;
-    }
-  } else if (file instanceof File) {
-    filePath = artworkFilePath({
-      classId: user.classId,
-      studentId: user.studentId,
-      artworkId,
-      fileName: file.name,
-    });
-    const { error: uploadError } = await client.storage
-      .from(ARTWORK_BUCKET)
-      .upload(filePath, file, {
-        // PDF는 브라우저에서 바로 열람할 수 있도록 Content-Type을 명시한다.
-        contentType: type === "pdf" ? "application/pdf" : file.type || undefined,
-        upsert: false,
+      thumbnailPath = artworkThumbnailPath(ids);
+      const { error: thumbError } = await bucket.upload(thumbnailPath, preview.bytes, {
+        contentType: preview.contentType,
+        upsert: true,
       });
-    if (uploadError) {
-      return NextResponse.json({ error: `파일 업로드 실패: ${uploadError.message}` }, { status: 400 });
-    }
-
-    if (thumbnailFile instanceof File) {
-      thumbnailPath = artworkThumbnailPath({ classId: user.classId, studentId: user.studentId, artworkId });
-      const { error: thumbError } = await client.storage
-        .from(ARTWORK_BUCKET)
-        .upload(thumbnailPath, thumbnailFile, { contentType: thumbnailFile.type || "image/jpeg", upsert: false });
       if (thumbError) thumbnailPath = null;
-    } else if (type === "image") {
-      thumbnailPath = filePath;
     }
   }
 
@@ -172,14 +137,14 @@ export async function POST(req: NextRequest) {
     .insert({
       id: artworkId,
       class_id: user.classId,
-      period_id: currentPeriod.id,
+      period_id: checked.periodId,
       student_id: user.studentId,
       type,
       file_path: filePath,
       thumbnail_path: thumbnailPath,
-      title,
-      ai_help_description: aiHelpDescription,
-      self_description: selfDescription,
+      title: text.title,
+      ai_help_description: text.aiHelpDescription,
+      self_description: text.selfDescription,
     })
     .select()
     .single();

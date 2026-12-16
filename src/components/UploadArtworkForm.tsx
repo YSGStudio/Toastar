@@ -5,10 +5,15 @@ import { useRouter } from "next/navigation";
 import {
   detectArtworkType,
   FILE_ACCEPT,
+  FILE_TOO_LARGE_MESSAGE,
+  MAX_FILE_BYTES,
+  MAX_FILE_MB,
   TYPE_ICONS,
   TYPE_LABELS,
   type UploadedArtworkType,
 } from "@/lib/artworkTypes";
+import { ARTWORK_BUCKET } from "@/lib/storagePaths";
+import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import type { TitlePreset } from "@/types/database";
 
 const MODE_LABELS = { file: "파일", link: "링크" } as const;
@@ -107,6 +112,65 @@ async function generatePdfThumbnail(file: File): Promise<Blob | null> {
   }
 }
 
+/** 서버에 JSON을 보낸다. 실패하면 학생에게 보여 줄 문구를 담아 던진다. */
+async function postJson(url: string, body: unknown) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }).catch(() => {
+    throw new Error("인터넷 연결을 확인하고 다시 시도해 주세요.");
+  });
+  // 서버가 JSON이 아닌 오류 화면을 돌려줄 수도 있다.
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data) throw new Error(data?.error ?? `업로드에 실패했습니다. (오류 ${res.status})`);
+  return data;
+}
+
+function generateThumbnail(file: File, type: UploadedArtworkType): Promise<Blob | null> {
+  if (type === "image") return generateImageThumbnail(file);
+  if (type === "video") return generateVideoThumbnail(file);
+  if (type === "pdf") return generatePdfThumbnail(file);
+  return Promise.resolve(null);
+}
+
+/**
+ * 파일을 저장소로 직접 올리고 작품 id를 돌려준다.
+ * Vercel 함수는 본문을 4.5MB까지만 받으므로 파일을 우리 서버로 보내면 안 된다.
+ */
+async function uploadFile(
+  file: File,
+  type: UploadedArtworkType,
+  text: Record<string, string>,
+): Promise<string> {
+  const ticket = await postJson("/api/artworks/upload-url", {
+    ...text,
+    fileName: file.name,
+    fileType: file.type,
+    fileSize: file.size,
+  });
+
+  const bucket = createSupabaseBrowserClient().storage.from(ARTWORK_BUCKET);
+  // PDF는 브라우저에서 바로 열람할 수 있도록 형식을 명시한다(기기에 따라 비어 있을 수 있다).
+  const body = type === "pdf" ? new Blob([file], { type: "application/pdf" }) : file;
+  const { error } = await bucket.uploadToSignedUrl(ticket.file.path, ticket.file.token, body);
+  if (error) {
+    throw new Error(
+      /maximum allowed size/i.test(error.message)
+        ? FILE_TOO_LARGE_MESSAGE
+        : `파일을 올리지 못했어요. 인터넷 연결을 확인하고 다시 시도해 주세요. (${error.message})`,
+    );
+  }
+
+  const thumbnail = ticket.thumbnail ? await generateThumbnail(file, type) : null;
+  if (thumbnail) {
+    // 썸네일은 부가 기능이라 실패해도 업로드를 막지 않는다.
+    await bucket.uploadToSignedUrl(ticket.thumbnail.path, ticket.thumbnail.token, thumbnail);
+  }
+
+  return ticket.artworkId;
+}
+
 export function UploadArtworkForm({ onUploaded }: { onUploaded: () => void }) {
   const router = useRouter();
   const [mode, setMode] = useState<UploadMode>("file");
@@ -142,6 +206,12 @@ export function UploadArtworkForm({ onUploaded }: { onUploaded: () => void }) {
       setError("이미지·동영상·오디오·PDF 파일만 올릴 수 있어요.");
       return;
     }
+    if (selected.size > MAX_FILE_BYTES) {
+      setFile(null);
+      setDetectedType(null);
+      setError(FILE_TOO_LARGE_MESSAGE);
+      return;
+    }
     setFile(selected);
     setDetectedType(detected);
   }
@@ -153,39 +223,17 @@ export function UploadArtworkForm({ onUploaded }: { onUploaded: () => void }) {
     try {
       if (!title) {
         setError("제목을 선택해 주세요.");
-        setLoading(false);
         return;
       }
 
-      const formData = new FormData();
-      formData.set("title", title);
-      formData.set("aiHelpDescription", aiHelpDescription);
-      formData.set("selfDescription", selfDescription);
-      formData.set("type", mode);
-
+      const text = { title, aiHelpDescription, selfDescription };
       if (mode === "link") {
-        formData.set("linkUrl", linkUrl);
+        await postJson("/api/artworks", { ...text, type: "link", linkUrl });
       } else if (file && detectedType) {
-        formData.set("file", file);
-        const thumbnail =
-          detectedType === "image"
-            ? await generateImageThumbnail(file)
-            : detectedType === "video"
-              ? await generateVideoThumbnail(file)
-              : detectedType === "pdf"
-                ? await generatePdfThumbnail(file)
-                : null;
-        if (thumbnail) formData.set("thumbnail", thumbnail, "thumbnail.jpg");
+        const artworkId = await uploadFile(file, detectedType, text);
+        await postJson("/api/artworks", { ...text, type: "file", artworkId });
       } else {
         setError("파일을 선택해 주세요.");
-        setLoading(false);
-        return;
-      }
-
-      const res = await fetch("/api/artworks", { method: "POST", body: formData });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error ?? "업로드에 실패했습니다.");
         return;
       }
       setTitle("");
@@ -196,6 +244,8 @@ export function UploadArtworkForm({ onUploaded }: { onUploaded: () => void }) {
       setLinkUrl("");
       onUploaded();
       router.refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "업로드에 실패했습니다.");
     } finally {
       setLoading(false);
     }
@@ -292,7 +342,7 @@ export function UploadArtworkForm({ onUploaded }: { onUploaded: () => void }) {
               {TYPE_LABELS[detectedType]} 자료로 올라가요
             </p>
           ) : (
-            <p className="text-xs text-zinc-400">이미지·동영상·오디오·PDF를 올릴 수 있어요.</p>
+            <p className="text-xs text-zinc-400">이미지·동영상·오디오·PDF를 {MAX_FILE_MB}MB까지 올릴 수 있어요.</p>
           )}
         </div>
       )}

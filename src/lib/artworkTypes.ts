@@ -2,6 +2,11 @@ import type { ArtworkType } from "@/types/database";
 
 export type UploadedArtworkType = Exclude<ArtworkType, "link">;
 
+/** 작품 파일 하나의 최대 크기. 화면과 서버가 같은 값을 쓴다. */
+export const MAX_FILE_MB = 50;
+export const MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024;
+export const FILE_TOO_LARGE_MESSAGE = `파일이 너무 커요. ${MAX_FILE_MB}MB 이하로 줄이거나 '링크'로 올려 주세요.`;
+
 /** 브라우저가 MIME 타입을 비워서 보내는 경우(HEIC 등)를 위한 확장자 기준 판별표. */
 const TYPE_BY_EXTENSION: Record<string, UploadedArtworkType> = {
   jpg: "image",
